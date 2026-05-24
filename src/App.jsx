@@ -1,7 +1,23 @@
 import { useEffect, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { fallbackRecipes } from './data/mpasiRecipes';
-import { hasSupabaseConfig, supabase } from './lib/supabase';
+import { useAuth } from './context/AuthContext';
+import { hasFirebaseConfig } from './lib/firebase';
+import {
+  createCareCard,
+  createChecklist,
+  createChecklistItem,
+  createComment,
+  deleteChecklist,
+  deleteComment,
+  fetchCareCards,
+  fetchMpasiRecipe,
+  fetchMpasiRecipes,
+  updateCareCard,
+  updateCareCardPositions,
+  updateChecklistItem,
+  updateComment,
+} from './services/firestoreService';
 
 const careStorageKey = 'kia-care-cards';
 
@@ -34,33 +50,10 @@ function Icon({ name, className = 'h-6 w-6' }) {
   );
 }
 
-function useSession() {
-  const [session, setSession] = useState(null);
-  const [loading, setLoading] = useState(Boolean(supabase));
-
-  useEffect(() => {
-    if (!supabase) return;
-
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setLoading(false);
-    });
-
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
-      setLoading(false);
-    });
-
-    return () => listener.subscription.unsubscribe();
-  }, []);
-
-  return { session, loading };
-}
-
-function Protected({ session, loading, children }) {
+function Protected({ user, loading, children }) {
   if (loading) return <LoadingScreen />;
-  if (!hasSupabaseConfig) return children;
-  if (!session) return <Navigate to="/login" replace />;
+  if (!hasFirebaseConfig) return children;
+  if (!user) return <Navigate to="/login" replace />;
   return children;
 }
 
@@ -72,19 +65,19 @@ function LoadingScreen() {
   );
 }
 
-function AppShell({ session, children }) {
+function AppShell({ user, children }) {
   const location = useLocation();
   const authRoute = ['/login', '/register'].includes(location.pathname);
 
   return (
     <div className="phone-shell">
       <div className={authRoute ? '' : 'safe-bottom'}>{children}</div>
-      {!authRoute && <BottomNav session={session} />}
+      {!authRoute && <BottomNav user={user} />}
     </div>
   );
 }
 
-function BottomNav({ session }) {
+function BottomNav({ user }) {
   const { pathname } = useLocation();
   const items = [
     { to: '/', label: 'Beranda', icon: 'home' },
@@ -104,7 +97,7 @@ function BottomNav({ session }) {
           </Link>
         );
       })}
-      {session && (
+      {user && (
         <div className="pointer-events-none absolute left-1/2 top-[-1.35rem] grid h-14 w-14 -translate-x-1/2 place-items-center rounded-full bg-primary text-white shadow-soft ring-4 ring-white">
           <Icon name="care" className="h-7 w-7" />
         </div>
@@ -115,6 +108,7 @@ function BottomNav({ session }) {
 
 function AuthPage({ mode }) {
   const navigate = useNavigate();
+  const { login, register, hasFirebaseConfig: configured } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
@@ -126,24 +120,21 @@ function AuthPage({ mode }) {
     event.preventDefault();
     setMessage('');
 
-    if (!hasSupabaseConfig) {
-      setMessage('Supabase belum dikonfigurasi. Isi VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY.');
+    if (!configured) {
+      setMessage('Firebase belum dikonfigurasi. Isi semua VITE_FIREBASE_* environment variable.');
       return;
     }
 
     setBusy(true);
-    const payload = { email, password };
-    const { error } = isRegister
-      ? await supabase.auth.signUp({ ...payload, options: { data: { full_name: name } } })
-      : await supabase.auth.signInWithPassword(payload);
-
-    setBusy(false);
-    if (error) {
+    try {
+      if (isRegister) await register(email, password, name);
+      else await login(email, password);
+      navigate('/', { replace: true });
+    } catch (error) {
       setMessage(error.message);
-      return;
+    } finally {
+      setBusy(false);
     }
-
-    navigate('/', { replace: true });
   }
 
   return (
@@ -186,8 +177,8 @@ function AuthPage({ mode }) {
   );
 }
 
-function HomePage({ session }) {
-  const displayName = session?.user?.user_metadata?.full_name || session?.user?.email?.split('@')[0] || 'Keluarga KIA';
+function HomePage({ user }) {
+  const displayName = user?.displayName || user?.email?.split('@')[0] || 'Keluarga KIA';
   const menus = [
     { to: '/care', title: 'Perawatan Bayi', desc: 'Card perawatan, deskripsi, dan checklist harian si kecil.', icon: 'care', tone: 'bg-pink-50 text-primary' },
     { to: '/mpasi', title: 'MPASI', desc: 'Inspirasi resep lengkap dengan tips dan catatan alergi.', icon: 'food', tone: 'bg-cyan-50 text-secondary' },
@@ -250,6 +241,9 @@ const sampleCareCards = [
     label_color: '#d60056',
     due_date: '',
     member_count: 1,
+    comments: [
+      { id: 'sample-comment-1', comment: 'Pantau rutinitas ini setelah mandi pagi.', authorName: 'Keluarga KIA' },
+    ],
     checklists: [
       {
         id: 'sample-list-1',
@@ -271,6 +265,7 @@ const sampleCareCards = [
     label_color: '#2398b8',
     due_date: '',
     member_count: 2,
+    comments: [],
     checklists: [
       {
         id: 'sample-list-2',
@@ -285,7 +280,7 @@ const sampleCareCards = [
   },
 ];
 
-function BabyCarePage({ session }) {
+function BabyCarePage({ user }) {
   const [cards, setCards] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [newTitle, setNewTitle] = useState('');
@@ -296,28 +291,21 @@ function BabyCarePage({ session }) {
 
   useEffect(() => {
     loadCards();
-  }, [session]);
+  }, [user]);
 
   function setAndCache(nextCards) {
     setCards(nextCards);
-    if (!supabase) localStorage.setItem(careStorageKey, JSON.stringify(nextCards));
+    if (!hasFirebaseConfig) localStorage.setItem(careStorageKey, JSON.stringify(nextCards));
   }
 
   async function loadCards() {
-    if (!supabase || !session) {
+    if (!hasFirebaseConfig || !user) {
       const cached = localStorage.getItem(careStorageKey);
       setCards(cached ? JSON.parse(cached) : sampleCareCards);
       return;
     }
 
-    const { data } = await supabase
-      .from('care_cards')
-      .select('*, care_checklists(*, care_checklist_items(*))')
-      .eq('user_id', session.user.id)
-      .order('position', { ascending: true })
-      .order('position', { foreignTable: 'care_checklists.care_checklist_items', ascending: true });
-
-    setCards((data || []).map(normalizeCareCard));
+    setCards((await fetchCareCards(user.uid)).map(normalizeCareCard));
   }
 
   async function createCard(event) {
@@ -341,20 +329,16 @@ function BabyCarePage({ session }) {
     setNewTitle('');
     setAddingCard(false);
 
-    if (supabase && session) {
-      const { data } = await supabase
-        .from('care_cards')
-        .insert({ user_id: session.user.id, title, position: draft.position })
-        .select('*')
-        .single();
-      if (data) setCards((current) => current.map((card) => (card.id === draft.id ? normalizeCareCard(data) : card)));
+    if (hasFirebaseConfig && user) {
+      const data = await createCareCard(user.uid, title, draft.position);
+      setCards((current) => current.map((card) => (card.id === draft.id ? normalizeCareCard(data) : card)));
     }
   }
 
   async function updateCard(cardId, patch) {
     const nextCards = cards.map((card) => (card.id === cardId ? { ...card, ...patch } : card));
     setAndCache(nextCards);
-    if (supabase) await supabase.from('care_cards').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', cardId);
+    if (hasFirebaseConfig) await updateCareCard(cardId, patch);
   }
 
   async function addChecklist(cardId) {
@@ -364,15 +348,15 @@ function BabyCarePage({ session }) {
     const checklist = { id: crypto.randomUUID(), title: 'Checklist', items: [] };
     updateLocalChecklist(cardId, (lists) => [...lists, checklist]);
 
-    if (supabase) {
-      const { data } = await supabase.from('care_checklists').insert({ card_id: cardId, title: 'Checklist' }).select('*').single();
-      if (data) updateLocalChecklist(cardId, () => [{ id: data.id, title: data.title, items: [] }]);
+    if (hasFirebaseConfig && user) {
+      const data = await createChecklist(user.uid, cardId);
+      updateLocalChecklist(cardId, () => [data]);
     }
   }
 
-  async function deleteChecklist(cardId, checklistId) {
+  async function removeChecklist(cardId, checklistId) {
     updateLocalChecklist(cardId, (lists) => lists.filter((list) => list.id !== checklistId));
-    if (supabase) await supabase.from('care_checklists').delete().eq('id', checklistId);
+    if (hasFirebaseConfig) await deleteChecklist(checklistId);
   }
 
   async function addChecklistItem(cardId, checklistId, text) {
@@ -382,13 +366,9 @@ function BabyCarePage({ session }) {
     const item = { id: crypto.randomUUID(), text: trimmed, is_checked: false, position: checklist?.items.length || 0 };
 
     updateLocalChecklistItems(cardId, checklistId, (items) => [...items, item]);
-    if (supabase) {
-      const { data } = await supabase
-        .from('care_checklist_items')
-        .insert({ checklist_id: checklistId, text: trimmed, position: item.position })
-        .select('*')
-        .single();
-      if (data) updateLocalChecklistItems(cardId, checklistId, (items) => items.map((current) => (current.id === item.id ? normalizeChecklistItem(data) : current)));
+    if (hasFirebaseConfig && user) {
+      const data = await createChecklistItem(user.uid, cardId, checklistId, trimmed, item.position);
+      updateLocalChecklistItems(cardId, checklistId, (items) => items.map((current) => (current.id === item.id ? normalizeChecklistItem(data) : current)));
     }
   }
 
@@ -401,7 +381,32 @@ function BabyCarePage({ session }) {
         return { ...item, is_checked: nextChecked };
       }),
     );
-    if (supabase) await supabase.from('care_checklist_items').update({ is_checked: nextChecked, updated_at: new Date().toISOString() }).eq('id', itemId);
+    if (hasFirebaseConfig) await updateChecklistItem(itemId, { is_checked: nextChecked });
+  }
+
+  async function addComment(cardId, comment) {
+    const trimmed = comment.trim();
+    if (!trimmed) return;
+    const draft = { id: crypto.randomUUID(), userId: user?.uid || 'preview', cardId, comment: trimmed, authorName: user?.displayName || 'Keluarga KIA' };
+    setAndCache(cards.map((card) => (card.id === cardId ? { ...card, comments: [...(card.comments || []), draft], comments_count: (card.comments || []).length + 1 } : card)));
+    if (hasFirebaseConfig && user) {
+      const saved = await createComment(user.uid, cardId, trimmed, user.displayName || user.email);
+      setAndCache(cards.map((card) => (card.id === cardId ? { ...card, comments: [...(card.comments || []), saved], comments_count: (card.comments || []).length + 1 } : card)));
+    }
+  }
+
+  async function editComment(cardId, commentId, comment) {
+    setAndCache(cards.map((card) => (card.id === cardId ? { ...card, comments: (card.comments || []).map((item) => (item.id === commentId ? { ...item, comment } : item)) } : card)));
+    if (hasFirebaseConfig) await updateComment(commentId, comment);
+  }
+
+  async function removeComment(cardId, commentId) {
+    setAndCache(cards.map((card) => {
+      if (card.id !== cardId) return card;
+      const comments = (card.comments || []).filter((item) => item.id !== commentId);
+      return { ...card, comments, comments_count: comments.length };
+    }));
+    if (hasFirebaseConfig) await deleteComment(commentId);
   }
 
   function updateLocalChecklist(cardId, updater) {
@@ -433,9 +438,9 @@ function BabyCarePage({ session }) {
     const positioned = nextCards.map((card, index) => ({ ...card, position: index }));
     setAndCache(positioned);
 
-    if (supabase) {
+    if (hasFirebaseConfig) {
       setSaving(true);
-      await Promise.all(positioned.map((card) => supabase.from('care_cards').update({ position: card.position }).eq('id', card.id)));
+      await updateCareCardPositions(positioned);
       setSaving(false);
     }
   }
@@ -473,7 +478,7 @@ function BabyCarePage({ session }) {
         )}
       </section>
 
-      <p className="mt-3 text-center text-xs text-neutral/50">{saving ? 'Menyimpan urutan...' : supabase ? 'Perubahan tersimpan ke Supabase' : 'Mode preview tersimpan di browser'}</p>
+      <p className="mt-3 text-center text-xs text-neutral/50">{saving ? 'Menyimpan urutan...' : hasFirebaseConfig ? 'Perubahan tersimpan ke Firebase' : 'Mode preview tersimpan di browser'}</p>
 
       {selectedCard && (
         <CareCardModal
@@ -481,9 +486,12 @@ function BabyCarePage({ session }) {
           onClose={() => setSelectedId(null)}
           onUpdateCard={updateCard}
           onAddChecklist={addChecklist}
-          onDeleteChecklist={deleteChecklist}
+          onDeleteChecklist={removeChecklist}
           onAddChecklistItem={addChecklistItem}
           onToggleChecklistItem={toggleChecklistItem}
+          onAddComment={addComment}
+          onEditComment={editComment}
+          onDeleteComment={removeComment}
         />
       )}
     </main>
@@ -522,7 +530,18 @@ function CareCard({ card, onOpen, onDragStart, onDragOver, onDrop }) {
   );
 }
 
-function CareCardModal({ card, onClose, onUpdateCard, onAddChecklist, onDeleteChecklist, onAddChecklistItem, onToggleChecklistItem }) {
+function CareCardModal({
+  card,
+  onClose,
+  onUpdateCard,
+  onAddChecklist,
+  onDeleteChecklist,
+  onAddChecklistItem,
+  onToggleChecklistItem,
+  onAddComment,
+  onEditComment,
+  onDeleteComment,
+}) {
   const [title, setTitle] = useState(card.title);
   const [descriptionDraft, setDescriptionDraft] = useState(card.description || '');
   const [editingDescription, setEditingDescription] = useState(!card.description);
@@ -532,6 +551,9 @@ function CareCardModal({ card, onClose, onUpdateCard, onAddChecklist, onDeleteCh
   const [labelColor, setLabelColor] = useState(card.label_color || '#d60056');
   const [dueDate, setDueDate] = useState(card.due_date || '');
   const [memberCount, setMemberCount] = useState(card.member_count || 1);
+  const [commentDraft, setCommentDraft] = useState('');
+  const [editingCommentId, setEditingCommentId] = useState('');
+  const [editingCommentText, setEditingCommentText] = useState('');
 
   useEffect(() => {
     setTitle(card.title);
@@ -557,6 +579,20 @@ function CareCardModal({ card, onClose, onUpdateCard, onAddChecklist, onDeleteCh
     event.preventDefault();
     onAddChecklistItem(card.id, checklistId, newItemText[checklistId] || '');
     setNewItemText({ ...newItemText, [checklistId]: '' });
+  }
+
+  async function submitComment(event) {
+    event.preventDefault();
+    await onAddComment(card.id, commentDraft);
+    setCommentDraft('');
+  }
+
+  async function submitEditedComment(commentId) {
+    const trimmed = editingCommentText.trim();
+    if (!trimmed) return;
+    await onEditComment(card.id, commentId, trimmed);
+    setEditingCommentId('');
+    setEditingCommentText('');
   }
 
   return (
@@ -674,6 +710,55 @@ function CareCardModal({ card, onClose, onUpdateCard, onAddChecklist, onDeleteCh
               </section>
             );
           })}
+
+          <section className="mt-8 grid grid-cols-[1.5rem_1fr] gap-3">
+            <Icon name="comment" className="mt-1 h-6 w-6 text-neutral" />
+            <div>
+              <h3 className="font-extrabold">Comments</h3>
+              <form className="mt-3 flex gap-2" onSubmit={submitComment}>
+                <input
+                  className="input input-bordered h-11 min-w-0 flex-1 rounded-md"
+                  value={commentDraft}
+                  onChange={(event) => setCommentDraft(event.target.value)}
+                  placeholder="Write a comment..."
+                />
+                <button className="btn btn-primary h-11 rounded-md text-white">Save</button>
+              </form>
+
+              <div className="mt-4 grid gap-3">
+                {(card.comments || []).map((comment) => (
+                  <article key={comment.id} className="rounded-lg border border-base-300 bg-base-100 p-3">
+                    <div className="flex items-center justify-between gap-3">
+                      <p className="text-sm font-bold">{comment.authorName || 'Keluarga KIA'}</p>
+                      <div className="flex gap-1">
+                        <button
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => {
+                            setEditingCommentId(comment.id);
+                            setEditingCommentText(comment.comment);
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button className="btn btn-ghost btn-xs text-error" onClick={() => onDeleteComment(card.id, comment.id)}>Delete</button>
+                      </div>
+                    </div>
+                    {editingCommentId === comment.id ? (
+                      <div className="mt-2">
+                        <textarea className="textarea textarea-bordered min-h-20 w-full rounded-md" value={editingCommentText} onChange={(event) => setEditingCommentText(event.target.value)} />
+                        <div className="mt-2 flex gap-2">
+                          <button className="btn btn-primary btn-xs text-white" onClick={() => submitEditedComment(comment.id)}>Save</button>
+                          <button className="btn btn-ghost btn-xs" onClick={() => setEditingCommentId('')}>Cancel</button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="mt-2 text-sm leading-relaxed text-neutral/75">{comment.comment}</p>
+                    )}
+                  </article>
+                ))}
+              </div>
+            </div>
+          </section>
         </div>
       </div>
       <button className="modal-backdrop" onClick={onClose}>close</button>
@@ -727,9 +812,8 @@ function MpasiPage() {
 
   useEffect(() => {
     async function loadRecipes() {
-      if (!supabase) return;
-      const { data } = await supabase.from('mpasi_recipes').select('*').order('created_at', { ascending: false });
-      if (data?.length) setRecipes(data);
+      if (!hasFirebaseConfig) return;
+      setRecipes(await fetchMpasiRecipes(fallbackRecipes));
     }
     loadRecipes();
   }, []);
@@ -762,8 +846,8 @@ function MpasiDetailPage() {
 
   useEffect(() => {
     async function loadRecipe() {
-      if (!supabase) return;
-      const { data } = await supabase.from('mpasi_recipes').select('*').eq('id', id).maybeSingle();
+      if (!hasFirebaseConfig) return;
+      const data = await fetchMpasiRecipe(id);
       if (data) setRecipe(data);
     }
     loadRecipe();
@@ -812,12 +896,13 @@ function RecipeBlock({ title, value, ordered = false }) {
   );
 }
 
-function AccountPage({ session }) {
+function AccountPage({ user }) {
   const navigate = useNavigate();
-  const email = session?.user?.email || 'Preview mode';
+  const { logout } = useAuth();
+  const email = user?.email || 'Preview mode';
 
-  async function logout() {
-    if (supabase) await supabase.auth.signOut();
+  async function handleLogout() {
+    await logout();
     navigate('/login', { replace: true });
   }
 
@@ -836,7 +921,7 @@ function AccountPage({ session }) {
             <p className="truncate text-sm text-neutral/60">{email}</p>
           </div>
         </div>
-        <button className="btn btn-primary mt-6 h-12 w-full rounded-lg text-white" onClick={logout}>
+        <button className="btn btn-primary mt-6 h-12 w-full rounded-lg text-white" onClick={handleLogout}>
           <Icon name="logout" className="h-5 w-5" /> Logout
         </button>
       </section>
@@ -859,21 +944,21 @@ function asText(value) {
 }
 
 export default function App() {
-  const { session, loading } = useSession();
-  const protectedProps = { session, loading };
+  const { user, loading } = useAuth();
+  const protectedProps = { user, loading };
 
   return (
-    <AppShell session={session}>
+    <AppShell user={user}>
       <Routes>
         <Route path="/login" element={<AuthPage mode="login" />} />
         <Route path="/register" element={<AuthPage mode="register" />} />
-        <Route path="/" element={<Protected {...protectedProps}><HomePage session={session} /></Protected>} />
-        <Route path="/care" element={<Protected {...protectedProps}><BabyCarePage session={session} /></Protected>} />
-        <Route path="/perawatan" element={<Protected {...protectedProps}><BabyCarePage session={session} /></Protected>} />
+        <Route path="/" element={<Protected {...protectedProps}><HomePage user={user} /></Protected>} />
+        <Route path="/care" element={<Protected {...protectedProps}><BabyCarePage user={user} /></Protected>} />
+        <Route path="/perawatan" element={<Protected {...protectedProps}><BabyCarePage user={user} /></Protected>} />
         <Route path="/baby-care" element={<Navigate to="/care" replace />} />
         <Route path="/mpasi" element={<Protected {...protectedProps}><MpasiPage /></Protected>} />
         <Route path="/mpasi/:id" element={<Protected {...protectedProps}><MpasiDetailPage /></Protected>} />
-        <Route path="/account" element={<Protected {...protectedProps}><AccountPage session={session} /></Protected>} />
+        <Route path="/account" element={<Protected {...protectedProps}><AccountPage user={user} /></Protected>} />
       </Routes>
     </AppShell>
   );
